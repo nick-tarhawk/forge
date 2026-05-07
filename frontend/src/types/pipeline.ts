@@ -2,6 +2,15 @@
 
 export type BrowseMode = "open_file" | "save_file" | "directory";
 
+export type WidgetKind =
+  | "slider"
+  | "number"
+  | "dropdown"
+  | "text"
+  | "date"
+  | "daterange"
+  | "toggle";
+
 export interface BlockParamSpec {
   key: string;
   type: string;
@@ -10,6 +19,8 @@ export interface BlockParamSpec {
   description: string;
   example: unknown;
   browse_mode?: BrowseMode | null;
+  widget_kind?: WidgetKind | null;
+  widget_options?: Record<string, unknown> | null;
 }
 
 export interface BlockSpec {

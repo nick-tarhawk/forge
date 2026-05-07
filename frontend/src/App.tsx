@@ -11,6 +11,7 @@ import {
   type ReactFlowInstance,
 } from "@xyflow/react";
 import { exportPipelinePng, exportPipelinePdf } from "./utils/exportCanvas";
+import { focusEditorByKey } from "./utils/editorFocusRegistry";
 import {
   downloadPipelineExport,
   installCustomBlock,
@@ -22,9 +23,11 @@ import {
   listCustomBlocks,
   type InstallBlockResult,
   type CustomBlockEntry,
+  type RunOptions,
 } from "./api/client";
 import { BlockPalette } from "./components/BlockPalette";
-import { Canvas } from "./components/Canvas";
+import { BlockPickerPopover } from "./components/BlockPickerPopover";
+import { Canvas, type PaneConnectEndInfo } from "./components/Canvas";
 import { NodeInspector } from "./components/NodeInspector";
 import { NodeOperationsProvider } from "./components/NodeOperationsContext";
 import { OnboardingTour } from "./components/OnboardingTour";
@@ -550,11 +553,16 @@ export default function App() {
     };
   }, []);
 
-  // Wrapped run handler — tracks run count for the onboarding tour
-  const handleRunPipeline = useCallback(() => {
-    runPipeline();
-    setRunCount((c) => c + 1);
-  }, [runPipeline]);
+  // Wrapped run handler — tracks run count for the onboarding tour. Accepts
+  // optional RunOptions so the toolbar dropdown can request "force re-run all"
+  // and the Ctrl-Enter shortcut can request "run only this block".
+  const handleRunPipeline = useCallback(
+    (options?: RunOptions) => {
+      runPipeline(options);
+      setRunCount((c) => c + 1);
+    },
+    [runPipeline],
+  );
 
   useEffect(() => {
     if (prevIsRunningRef.current && !isRunning && !runError) {
@@ -631,6 +639,9 @@ export default function App() {
   // Track which block spec is being dragged from the palette
   const [draggingSpec, setDraggingSpec] = useState<BlockSpec | null>(null);
   const [draggingComment, setDraggingComment] = useState(false);
+  // When a connection drag ends on empty canvas, this stores where + which
+  // handle so we can render the block picker and wire the new node up.
+  const [pendingConnect, setPendingConnect] = useState<PaneConnectEndInfo | null>(null);
   const historyRef = useRef<GraphSnapshot[]>([]);
   const lastHistorySignatureRef = useRef<string | null>(null);
   const isApplyingUndoRef = useRef(false);
@@ -771,6 +782,46 @@ export default function App() {
     [addComment, pushHistorySnapshot],
   );
 
+  // Picker flow: a connection drag ended on empty canvas. The picker (rendered
+  // below) calls back with the chosen spec; we add the node at the recorded
+  // flow position and wire it to whichever handle the drag started from.
+  const handlePickerSelect = useCallback(
+    (spec: BlockSpec) => {
+      const info = pendingConnect;
+      setPendingConnect(null);
+      if (!info) return;
+
+      pushHistorySnapshot();
+      const newId = addNode(spec, { x: info.flowX, y: info.flowY });
+
+      // handleType refers to the handle the user *started* the drag on.
+      // "source" → existing node's output → new node is the consumer (input_0).
+      // "target" → existing node's input  → new node is the producer (output_0).
+      const isFromOutput = info.handleType === "source";
+      const source = isFromOutput ? info.sourceNodeId : newId;
+      const sourceHandle = isFromOutput ? info.handleId : "output_0";
+      const target = isFromOutput ? newId : info.sourceNodeId;
+      const targetHandle = isFromOutput ? "input_0" : info.handleId;
+
+      setEdges((es) =>
+        addEdge(
+          {
+            id: `e_${source}_${target}_${Date.now()}`,
+            source,
+            sourceHandle,
+            target,
+            targetHandle,
+            type: "smoothstep",
+            animated: false,
+          },
+          es,
+        ),
+      );
+      setSelectedNodeId(newId);
+    },
+    [addNode, pendingConnect, pushHistorySnapshot, setEdges, setSelectedNodeId],
+  );
+
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
       pushHistorySnapshot();
@@ -783,6 +834,26 @@ export default function App() {
     const handler = (event: KeyboardEvent) => {
       if (isEditableTarget(event.target)) return;
 
+      // Plain Enter on a selected node with a code editor → refocus the
+      // editor. Pairs with the Esc-to-blur binding in MonacoCodeEditor: Esc
+      // moves focus out so canvas shortcuts work, Enter moves it back in.
+      // Goes through the editor focus registry (which calls editor.focus())
+      // rather than DOM selectors — Monaco's internal focus state isn't
+      // always re-derived from a raw textarea focus event.
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        selectedNodeId
+      ) {
+        if (focusEditorByKey(selectedNodeId)) {
+          event.preventDefault();
+          return;
+        }
+      }
+
       if (
         event.key === "?" &&
         event.shiftKey &&
@@ -794,6 +865,120 @@ export default function App() {
         if (!showWelcome && !showTour && !selectedNodeId && !hasSelectedNodes) {
           event.preventDefault();
           setShowReplayTourToast(true);
+        }
+        return;
+      }
+
+      // Shift+Arrow: navigate to the linked neighbor most aligned with the
+      // arrow direction. Disambiguates multi-input/output by geometry —
+      // multiple connected neighbors → pick the one whose center vector
+      // from the selected node has the highest cosine similarity with the
+      // arrow direction (ties broken by closer distance). Plain arrows
+      // (without shift) keep their existing behavior of moving the node.
+      if (
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        (event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "ArrowUp" ||
+          event.key === "ArrowDown")
+      ) {
+        if (!selectedNodeId) return;
+        const selected = nodes.find((n) => n.id === selectedNodeId);
+        if (!selected || selected.type === "commentBlock") return;
+
+        const dir =
+          event.key === "ArrowRight"
+            ? { x: 1, y: 0 }
+            : event.key === "ArrowLeft"
+              ? { x: -1, y: 0 }
+              : event.key === "ArrowUp"
+                ? { x: 0, y: -1 }
+                : { x: 0, y: 1 };
+
+        const center = (n: Node<ForgeNodeData>) => {
+          const w =
+            (typeof n.style?.width === "number" ? Number(n.style.width) : 0) ||
+            (typeof n.width === "number" ? n.width : 220);
+          const h =
+            (typeof n.style?.height === "number"
+              ? Number(n.style.height)
+              : 0) || (typeof n.height === "number" ? n.height : 160);
+          return {
+            x: n.position.x + w / 2,
+            y: n.position.y + h / 2,
+          };
+        };
+        const sc = center(selected);
+
+        // Collect linked neighbors via any edge.
+        const neighborIds = new Set<string>();
+        for (const e of edges) {
+          if (e.source === selectedNodeId) neighborIds.add(e.target);
+          if (e.target === selectedNodeId) neighborIds.add(e.source);
+        }
+
+        let best: { id: string; score: number; dist: number } | null = null;
+        for (const nid of neighborIds) {
+          const n = nodes.find((x) => x.id === nid);
+          if (!n || n.type === "commentBlock") continue;
+          const nc = center(n);
+          const dx = nc.x - sc.x;
+          const dy = nc.y - sc.y;
+          const dot = dir.x * dx + dir.y * dy;
+          if (dot <= 0) continue; // wrong half-plane
+          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+          const score = dot / dist; // cosine similarity
+          if (
+            best === null ||
+            score > best.score ||
+            (score === best.score && dist < best.dist)
+          ) {
+            best = { id: nid, score, dist };
+          }
+        }
+
+        if (best) {
+          event.preventDefault();
+          // Update React Flow's per-node selection flag too — App's
+          // selectedNodeId only mirrors that state for the inspector.
+          const targetId = best.id;
+          setNodes((ns) =>
+            ns.map((n) =>
+              n.selected === (n.id === targetId)
+                ? n
+                : { ...n, selected: n.id === targetId },
+            ),
+          );
+          setSelectedNodeId(targetId);
+          // Fit the viewport to the new node with breathing room. fitBounds
+          // computes pan + zoom so the node fits with `padding` margin; the
+          // maxZoom cap keeps tiny nodes from being blown up to fill the
+          // screen, the minZoom keeps huge nodes from collapsing the view.
+          const target = nodes.find((n) => n.id === targetId);
+          if (target && rfInstanceRef.current) {
+            const w =
+              (typeof target.style?.width === "number"
+                ? Number(target.style.width)
+                : 0) ||
+              (typeof target.width === "number" ? target.width : 220);
+            const h =
+              (typeof target.style?.height === "number"
+                ? Number(target.style.height)
+                : 0) ||
+              (typeof target.height === "number" ? target.height : 160);
+            rfInstanceRef.current.fitBounds(
+              {
+                x: target.position.x,
+                y: target.position.y,
+                width: w,
+                height: h,
+              },
+              { padding: 0.35, duration: 220, maxZoom: 1.2, minZoom: 0.4 },
+            );
+          }
         }
         return;
       }
@@ -877,6 +1062,55 @@ export default function App() {
         event.preventDefault();
         undoLastStructuralChange();
       }
+
+      // Ctrl/Cmd-N: create a new FreeformCode block downstream of the
+      // currently-selected FreeformCode block, wired in and selected so the
+      // editor receives focus on first paint.
+      if (key === "n" && !event.shiftKey) {
+        if (!selectedNodeId) return;
+        const source = nodes.find((n) => n.id === selectedNodeId);
+        if (!source || source.type === "commentBlock") return;
+        if (source.data.blockKey !== "FreeformCode") return;
+        const freeformSpec = blocks.find((b) => b.key === "FreeformCode");
+        if (!freeformSpec) return;
+
+        event.preventDefault();
+        pushHistorySnapshot();
+
+        const sourceWidth =
+          typeof source.style?.width === "number"
+            ? Number(source.style.width)
+            : typeof source.width === "number"
+              ? source.width
+              : 480;
+        const newPosition = {
+          x: source.position.x + sourceWidth + 80,
+          y: source.position.y,
+        };
+        const newId = addNode(freeformSpec, newPosition);
+        const newEdge: Edge = {
+          id: `e_${source.id}_${newId}_${Date.now()}`,
+          source: source.id,
+          sourceHandle: "output_0",
+          target: newId,
+          targetHandle: "input_0",
+          type: "smoothstep",
+          animated: false,
+        };
+        setEdges((es) => [...es, newEdge]);
+        setSelectedNodeId(newId);
+        return;
+      }
+
+      // Ctrl/Cmd-Enter: run only the selected block, forcing recompute.
+      // Upstream nodes serve from cached checkpoints; if any upstream is
+      // missing, the runner skips the target (the node turns idle).
+      if (event.key === "Enter") {
+        if (!selectedNodeId) return;
+        event.preventDefault();
+        handleRunPipeline({ force: true, onlyNodeIds: [selectedNodeId] });
+        return;
+      }
     };
 
     window.addEventListener("keydown", handler);
@@ -885,6 +1119,9 @@ export default function App() {
     nodes,
     edges,
     selectedNodeId,
+    addNode,
+    blocks,
+    handleRunPipeline,
     pasteNodes,
     setEdges,
     pushHistorySnapshot,
@@ -1027,6 +1264,7 @@ export default function App() {
           onDropBlock={handleDropBlock}
           onDropComment={handleDropComment}
           onDropBlockFile={handleDropBlockFile}
+          onPaneConnectEnd={setPendingConnect}
           draggingSpec={draggingSpec}
           draggingComment={draggingComment}
           onCanvasReady={(instance, wrapper) => {
@@ -1044,6 +1282,17 @@ export default function App() {
         )}
         </NodeOperationsProvider>
       </div>
+
+      {pendingConnect && (
+        <BlockPickerPopover
+          blocks={blocks}
+          mode={pendingConnect.handleType === "source" ? "fromOutput" : "fromInput"}
+          screenX={pendingConnect.screenX}
+          screenY={pendingConnect.screenY}
+          onSelect={handlePickerSelect}
+          onClose={() => setPendingConnect(null)}
+        />
+      )}
 
       {showWelcome && (
         <OnboardingWelcome onStartTour={handleStartTour} onSkip={handleSkipOnboarding} />

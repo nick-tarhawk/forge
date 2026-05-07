@@ -60,7 +60,23 @@ class PipelineRunner:
         self,
         pipeline: dict[str, Any],
         event_callback: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        force_rerun: bool = False,
+        only_node_ids: set[str] | None = None,
     ) -> PipelineRunResult:
+        """Run the pipeline, with optional flags to override default staleness:
+
+        force_rerun:
+            When True, ignore matching checkpoints and re-execute every node
+            that's reachable. Used by the toolbar's "Force re-run all" entry.
+
+        only_node_ids:
+            When set, restrict execution to these specific nodes — every other
+            node MUST be served from an existing checkpoint (or it's skipped,
+            which in turn blocks any descendant). Used by the Ctrl-Enter
+            "run only this block" shortcut. Combine with force_rerun=True to
+            force-recompute the targeted node even if its checkpoint is fresh.
+        """
         node_map, incoming, topo_order = self._prepare_graph(pipeline)
         node_results: dict[str, NodeExecutionResult] = {}
         node_outputs: dict[str, dict[str, pd.DataFrame]] = {}
@@ -132,7 +148,17 @@ class PipelineRunner:
                 should_force_execute = bool(
                     block_cls.should_force_execute(params_payload)
                 )
-                if existing_checkpoint_id is not None and not should_force_execute:
+                # Targeting: when only_node_ids is set, non-target nodes are
+                # only allowed to serve from an existing checkpoint. They
+                # never recompute (even if stale) — that's the point of
+                # "run only this block".
+                is_target = only_node_ids is None or node_id in only_node_ids
+                use_cached = (
+                    existing_checkpoint_id is not None
+                    and not should_force_execute
+                    and (not is_target or not force_rerun)
+                )
+                if use_cached:
                     output_handles = self._expected_output_handles(block_cls, params_payload)
                     node_outputs[node_id] = self.checkpoint_store.load_outputs(
                         existing_checkpoint_id, output_handles
@@ -155,6 +181,11 @@ class PipelineRunner:
                                 "checkpoint_id": existing_checkpoint_id,
                             }
                         )
+                    continue
+                # Non-target node with no cached checkpoint: skip rather than
+                # recompute. Downstream nodes that depend on it will see the
+                # missing entry in node_outputs and skip too.
+                if not is_target:
                     continue
 
                 input_data = self._resolve_input_data(

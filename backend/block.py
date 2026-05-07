@@ -44,6 +44,15 @@ class BlockValidationError(Exception):
 
 
 BrowseMode = Literal["open_file", "save_file", "directory"]
+WidgetKind = Literal[
+    "slider",
+    "number",
+    "dropdown",
+    "text",
+    "date",
+    "daterange",
+    "toggle",
+]
 
 
 def _annotation_allows_none(annotation: Any) -> bool:
@@ -87,14 +96,35 @@ def block_param(
     description: str | None = None,
     example: Any = PydanticUndefined,
     browse_mode: BrowseMode | None = None,
+    widget_kind: WidgetKind | None = None,
+    widget_options: dict[str, Any] | None = None,
 ) -> Any:
+    """Pydantic Field with Forge metadata.
+
+    `widget_kind` opts a parameter into inline widget rendering on the node
+    (slider, dropdown, date picker, etc.). `widget_options` carries kind-
+    specific config (e.g. `{"min": 0, "max": 100, "step": 1}` for sliders,
+    `{"options": ["a", "b"]}` for dropdowns). The frontend reads these from
+    the block spec and renders the matching control inline; editing the
+    widget goes through the standard param-update path so staleness
+    propagates automatically.
+    """
     field_kwargs: dict[str, Any] = {}
     if description is not None and description.strip():
         field_kwargs["description"] = description.strip()
     if example is not PydanticUndefined:
         field_kwargs["examples"] = [deepcopy(example)]
+
+    extras: dict[str, Any] = {}
     if browse_mode is not None:
-        field_kwargs["json_schema_extra"] = {"browse_mode": browse_mode}
+        extras["browse_mode"] = browse_mode
+    if widget_kind is not None:
+        extras["widget_kind"] = widget_kind
+    if widget_options:
+        extras["widget_options"] = deepcopy(widget_options)
+    if extras:
+        field_kwargs["json_schema_extra"] = extras
+
     if default is PydanticUndefined:
         return Field(**field_kwargs)
     return Field(default=deepcopy(default), **field_kwargs)

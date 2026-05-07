@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   listPipelines,
   deletePipeline as apiDeletePipeline,
+  type RunOptions,
 } from "@/api/client";
 import type { PipelineSummary } from "@/types/pipeline";
 import { SettingsModal } from "./SettingsModal";
@@ -25,7 +26,7 @@ interface ToolbarProps {
   onSave: () => Promise<string | undefined>;
   onPrettify: () => Promise<void>;
   onLoad: (id: string) => Promise<void>;
-  onRun: () => void;
+  onRun: (options?: RunOptions) => void;
   onStop: () => Promise<void>;
   onNewPipeline: () => void;
   isExporting?: boolean;
@@ -393,30 +394,10 @@ export function Toolbar({
         <div className="h-5 w-px bg-forge-border" />
 
         <div data-tour="run-button" className="flex items-center gap-2">
-          <button
-            onClick={onRun}
-            disabled={isRunning}
-            className={`
-              px-4 py-1.5 rounded text-sm font-semibold whitespace-nowrap
-              transition-[color,background-color,transform,box-shadow]
-              duration-150
-              ${
-                isRunning
-                  ? "bg-forge-running/30 text-forge-running cursor-wait"
-                  : "bg-forge-accent hover:bg-forge-accent-hover hover:shadow-lg hover:shadow-forge-accent/20 active:scale-[0.96] text-white cursor-pointer"
-              }
-            `}
-            title="Run pipeline (auto-saves first)"
-          >
-            {isRunning ? (
-              <span className="flex items-center gap-2">
-                <span className="inline-block w-2 h-2 rounded-full bg-forge-running animate-pulse" />
-                Running…
-              </span>
-            ) : (
-              "▶ Run"
-            )}
-          </button>
+          <RunButtonGroup
+            onRun={onRun}
+            isRunning={isRunning}
+          />
           {isRunning && (
             <button
               onClick={() => {
@@ -697,6 +678,109 @@ function LoadPanel({
               </button>
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface RunButtonGroupProps {
+  onRun: (options?: RunOptions) => void;
+  isRunning: boolean;
+}
+
+/** Split button: clicking the main half runs normally; clicking the caret
+ *  opens a small menu with "Force re-run all" (re-execute every node, ignore
+ *  cached checkpoints). The menu closes on outside click or Escape. */
+function RunButtonGroup({ onRun, isRunning }: RunButtonGroupProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (!containerRef.current?.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  const baseRunClass = `
+    py-1.5 text-sm font-semibold whitespace-nowrap
+    transition-[color,background-color,transform,box-shadow] duration-150
+    ${
+      isRunning
+        ? "bg-forge-running/30 text-forge-running cursor-wait"
+        : "bg-forge-accent hover:bg-forge-accent-hover hover:shadow-lg hover:shadow-forge-accent/20 active:scale-[0.96] text-white cursor-pointer"
+    }
+  `;
+
+  return (
+    <div ref={containerRef} className="relative flex items-stretch">
+      <button
+        onClick={() => onRun()}
+        disabled={isRunning}
+        className={`${baseRunClass} px-4 rounded-l border-r border-black/20`}
+        title="Run pipeline — execute stale nodes only (auto-saves first)"
+      >
+        {isRunning ? (
+          <span className="flex items-center gap-2">
+            <span className="inline-block w-2 h-2 rounded-full bg-forge-running animate-pulse" />
+            Running…
+          </span>
+        ) : (
+          "▶ Run"
+        )}
+      </button>
+      <button
+        onClick={() => setMenuOpen((open) => !open)}
+        disabled={isRunning}
+        aria-label="Run options"
+        aria-expanded={menuOpen}
+        className={`${baseRunClass} px-2 rounded-r`}
+        title="More run options"
+      >
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 10 10"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="2,4 5,7 8,4" />
+        </svg>
+      </button>
+
+      {menuOpen && !isRunning && (
+        <div
+          className="absolute right-0 top-full mt-1 z-[10000] min-w-[220px] bg-forge-surface border border-forge-border rounded shadow-xl shadow-black/40 py-1 animate-fade-in"
+          role="menu"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full text-left px-3 py-1.5 text-xs text-forge-text hover:bg-forge-accent/15"
+            onClick={() => {
+              setMenuOpen(false);
+              onRun({ force: true });
+            }}
+          >
+            <div className="font-medium">Force re-run all</div>
+            <div className="text-[10px] text-forge-muted leading-tight">
+              Re-execute every node, ignoring cached checkpoints.
+            </div>
+          </button>
         </div>
       )}
     </div>

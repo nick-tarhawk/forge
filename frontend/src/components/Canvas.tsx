@@ -12,6 +12,7 @@ import {
   type NodeTypes,
   type OnNodesChange,
   type OnEdgesChange,
+  type OnConnectStart,
   type ReactFlowInstance,
   BackgroundVariant,
 } from "@xyflow/react";
@@ -27,6 +28,16 @@ const NODE_TYPES: NodeTypes = {
   commentBlock: CommentNode as any,
 };
 
+export interface PaneConnectEndInfo {
+  sourceNodeId: string;
+  handleType: "source" | "target";
+  handleId: string;
+  screenX: number;
+  screenY: number;
+  flowX: number;
+  flowY: number;
+}
+
 interface CanvasProps {
   nodes: Node<ForgeNodeData>[];
   edges: Edge[];
@@ -39,6 +50,8 @@ interface CanvasProps {
   onDropBlock: (spec: BlockSpec, position: { x: number; y: number }) => void;
   onDropComment: (position: { x: number; y: number }) => void;
   onDropBlockFile?: (file: File) => void;
+  /** Fires when a connection drag ends on empty canvas (pane drop, no target handle). */
+  onPaneConnectEnd?: (info: PaneConnectEndInfo) => void;
   draggingSpec: BlockSpec | null;
   draggingComment: boolean;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -57,6 +70,7 @@ export function Canvas({
   onDropBlock,
   onDropComment,
   onDropBlockFile,
+  onPaneConnectEnd,
   draggingSpec,
   draggingComment,
   onCanvasReady,
@@ -64,6 +78,65 @@ export function Canvas({
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const rfInstance = useRef<ReactFlowInstance<any, any> | null>(null);
+  // Captured at onConnectStart so we know which handle started a drag that
+  // ends on empty canvas. Cleared in onConnectEnd (always, regardless of
+  // outcome) so no stale state leaks to the next interaction.
+  const connectFromRef = useRef<{
+    nodeId: string;
+    handleType: "source" | "target";
+    handleId: string;
+  } | null>(null);
+
+  const handleConnectStart: OnConnectStart = useCallback((_e, params) => {
+    if (params.nodeId && params.handleType && params.handleId) {
+      connectFromRef.current = {
+        nodeId: params.nodeId,
+        handleType: params.handleType,
+        handleId: params.handleId,
+      };
+    } else {
+      connectFromRef.current = null;
+    }
+  }, []);
+
+  const handleConnectEnd = useCallback(
+    (event: globalThis.MouseEvent | TouchEvent) => {
+      const src = connectFromRef.current;
+      connectFromRef.current = null;
+      if (!src || !onPaneConnectEnd) return;
+
+      // Detect "drop on empty canvas": React Flow renders the pane with the
+      // class `react-flow__pane`. Anything else (a node body, a handle) means
+      // a real connection attempt was already handled by onConnect.
+      const target = event.target as Element | null;
+      if (!target || !target.classList?.contains("react-flow__pane")) return;
+
+      const pt =
+        "clientX" in event
+          ? { x: event.clientX, y: event.clientY }
+          : event.changedTouches?.[0]
+            ? {
+                x: event.changedTouches[0].clientX,
+                y: event.changedTouches[0].clientY,
+              }
+            : null;
+      if (!pt) return;
+
+      const flowPos = rfInstance.current?.screenToFlowPosition?.(pt);
+      if (!flowPos) return;
+
+      onPaneConnectEnd({
+        sourceNodeId: src.nodeId,
+        handleType: src.handleType,
+        handleId: src.handleId,
+        screenX: pt.x,
+        screenY: pt.y,
+        flowX: flowPos.x,
+        flowY: flowPos.y,
+      });
+    },
+    [onPaneConnectEnd],
+  );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -159,6 +232,8 @@ export function Canvas({
         onConnect={(conn: Connection) => {
           onConnect(conn);
         }}
+        onConnectStart={handleConnectStart}
+        onConnectEnd={handleConnectEnd}
         onNodeClick={(_, node) => onNodeClick(node.id)}
         onPaneClick={onPaneClick}
         onSelectionChange={({ nodes: selectedNodes }) => {

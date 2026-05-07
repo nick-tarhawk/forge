@@ -1,6 +1,7 @@
-import type { CSSProperties } from "react";
+import { useCallback, useEffect, useRef, type CSSProperties } from "react";
 import Editor, { loader } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
+import { registerEditorFocus } from "@/utils/editorFocusRegistry";
 
 // Bind @monaco-editor/react to the bundled monaco-editor (instead of fetching
 // from the JSDelivr CDN). This makes the editor work offline / inside the
@@ -39,6 +40,10 @@ export interface MonacoCodeEditorProps {
   ariaLabel?: string;
   readOnly?: boolean;
   fontSize?: number;
+  /** Register this editor in the focus registry under this key so other
+   *  components (e.g. App's Enter shortcut) can re-focus it without DOM
+   *  spelunking. Typically the React Flow node id. */
+  focusKey?: string;
 }
 
 export function MonacoCodeEditor({
@@ -49,8 +54,41 @@ export function MonacoCodeEditor({
   ariaLabel,
   readOnly = false,
   fontSize = 12,
+  focusKey,
 }: MonacoCodeEditorProps) {
   configureLoaderOnce();
+
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+
+  // Esc → release editor focus so canvas-level shortcuts (Ctrl-N, Ctrl-Enter,
+  // Delete, copy/paste, etc.) hit App's keydown handler instead of being
+  // swallowed by Monaco. The context expression guards against stealing Esc
+  // from Monaco when an overlay is open — autocomplete, find, snippets, and
+  // parameter hints all use Esc to dismiss themselves, which we leave alone.
+  const handleEditorMount = useCallback(
+    (editor: monaco.editor.IStandaloneCodeEditor) => {
+      editorRef.current = editor;
+      editor.addCommand(
+        monaco.KeyCode.Escape,
+        () => {
+          const active = document.activeElement;
+          if (active instanceof HTMLElement) active.blur();
+        },
+        "!suggestWidgetVisible && !findWidgetVisible && !inSnippetMode && !parameterHintsVisible",
+      );
+    },
+    [],
+  );
+
+  // Register a focus handle keyed by node id so Enter (in App's keydown)
+  // can call editor.focus() through Monaco's own API.
+  useEffect(() => {
+    if (!focusKey) return;
+    return registerEditorFocus(focusKey, () => {
+      editorRef.current?.focus();
+    });
+  }, [focusKey]);
+
   const heightPx = typeof height === "number" ? `${height}px` : height;
   // When height is fixed numerically, expose vertical resize on the wrapper
   // (used in the side inspector). When height is fluid (e.g. "100%" inside a
@@ -73,6 +111,7 @@ export function MonacoCodeEditor({
         theme="vs-dark"
         value={value}
         onChange={(next) => onChange(next ?? "")}
+        onMount={handleEditorMount}
         options={{
           minimap: { enabled: false },
           scrollBeyondLastLine: false,

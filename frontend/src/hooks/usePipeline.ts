@@ -8,6 +8,7 @@ import {
   prettifyPipeline as apiPrettifyPipeline,
   updatePipeline,
   getPipeline,
+  type RunOptions,
 } from "@/api/client";
 import { useWebSocket } from "./useWebSocket";
 import type {
@@ -675,7 +676,7 @@ export function usePipeline() {
 
   // ── Run pipeline via WebSocket ──────────────────────────────────────────────
 
-  const runPipeline = useCallback(async () => {
+  const runPipeline = useCallback(async (runOptions?: RunOptions) => {
     if (isRunning) return;
     setIsRunning(true);
     setIsStopping(false);
@@ -693,7 +694,7 @@ export function usePipeline() {
         }),
       );
       activeRunPipelineIdRef.current = savedPipelineId;
-      wsConnect(savedPipelineId);
+      wsConnect(savedPipelineId, runOptions);
     } catch (error: unknown) {
       setIsRunning(false);
       setIsStopping(false);

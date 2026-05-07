@@ -141,6 +141,7 @@ def _execute_pipeline_worker(
     pipeline: dict[str, Any],
     _run_id: str,
     event_queue: FileEventQueueWriter,
+    run_options: dict[str, Any] | None = None,
 ) -> None:
     if settings.workspace_dir:
         os.environ["FORGE_WORKSPACE_DIR"] = settings.workspace_dir
@@ -156,8 +157,24 @@ def _execute_pipeline_worker(
     def on_event(event: dict[str, Any]) -> None:
         event_queue.put({"kind": "event", "payload": event})
 
+    options = run_options or {}
+    force_rerun = bool(options.get("force_rerun", False))
+    only_raw = options.get("only_node_ids")
+    only_node_ids: set[str] | None
+    if only_raw:
+        only_node_ids = {str(n) for n in only_raw if n}
+        if not only_node_ids:
+            only_node_ids = None
+    else:
+        only_node_ids = None
+
     try:
-        result = runner.run_pipeline(pipeline, on_event)
+        result = runner.run_pipeline(
+            pipeline,
+            on_event,
+            force_rerun=force_rerun,
+            only_node_ids=only_node_ids,
+        )
         event_queue.put(
             {
                 "kind": "result",
@@ -198,6 +215,7 @@ class ExecutionManager:
         self,
         pipeline_id: str,
         pipeline: dict[str, Any],
+        run_options: dict[str, Any] | None = None,
     ) -> ActiveExecution:
         with self._lock:
             self._prune_dead_locked()
@@ -217,6 +235,7 @@ class ExecutionManager:
                 pipeline=pipeline,
                 run_dir=run_dir,
                 event_log=event_log,
+                run_options=run_options or {},
             )
 
             run = ActiveExecution(
@@ -238,12 +257,13 @@ class ExecutionManager:
         pipeline: dict[str, Any],
         run_dir: Path,
         event_log: Path,
+        run_options: dict[str, Any] | None = None,
     ) -> mp.Process | subprocess.Popen[bytes]:
         if self._worker_target is not None:
             event_queue = FileEventQueueWriter(event_log)
             process = self._ctx.Process(
                 target=self._worker_target,
-                args=(self._settings, pipeline_id, pipeline, run_id, event_queue),
+                args=(self._settings, pipeline_id, pipeline, run_id, event_queue, run_options or {}),
                 daemon=True,
             )
             process.start()
@@ -266,6 +286,7 @@ class ExecutionManager:
             "pipeline": pipeline,
             "run_id": run_id,
             "event_log": str(event_log),
+            "run_options": run_options or {},
         }
         request_path.write_text(json.dumps(request_payload), encoding="utf-8")
         stderr_handle = stderr_path.open("ab")

@@ -213,12 +213,34 @@ class CheckpointStore:
             elif hasattr(image, "write_html"):
                 # Plotly Figure — persist as interactive HTML so the frontend
                 # can embed it in an iframe with full hover/pan/zoom support.
+                #
+                # Forge embeds these in resizable iframes, so the chart should
+                # fill its container, not be pinned to whatever width/height
+                # the author wrote in update_layout(). We strip those for the
+                # save (and restore them after, so the in-memory figure the
+                # user sees is unchanged) and turn on plotly's responsive
+                # config so the chart redraws when the iframe is resized.
                 name = f"{base}.html"
-                image.write_html(  # type: ignore[call-arg]
-                    str(image_dir / name),
-                    full_html=True,
-                    include_plotlyjs=True,
-                )
+                saved_w = getattr(image.layout, "width", None)
+                saved_h = getattr(image.layout, "height", None)
+                try:
+                    if saved_w is not None:
+                        image.layout.width = None
+                    if saved_h is not None:
+                        image.layout.height = None
+                    image.write_html(  # type: ignore[call-arg]
+                        str(image_dir / name),
+                        full_html=True,
+                        include_plotlyjs=True,
+                        default_width="100%",
+                        default_height="100%",
+                        config={"responsive": True},
+                    )
+                finally:
+                    if saved_w is not None:
+                        image.layout.width = saved_w
+                    if saved_h is not None:
+                        image.layout.height = saved_h
             elif hasattr(image, "write_image"):
                 # Non-Plotly image emitter (rare). Fall back to PNG via kaleido.
                 name = f"{base}.png"

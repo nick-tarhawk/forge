@@ -20,12 +20,15 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = _load_request(Path(args.request))
     settings = Settings(**payload["settings"])
+    raw_options = payload.get("run_options") or {}
+    run_options = raw_options if isinstance(raw_options, dict) else {}
     _execute_pipeline_worker(
         settings,
         str(payload["pipeline_id"]),
         dict(payload["pipeline"]),
         str(payload["run_id"]),
         FileEventQueueWriter(payload["event_log"]),
+        run_options,
     )
     return 0
 

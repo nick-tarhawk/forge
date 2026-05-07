@@ -9,6 +9,8 @@ from contextlib import contextmanager, redirect_stdout
 from html import escape
 from typing import Any, Iterator
 
+import dill
+
 import numpy as np
 import pandas as pd
 
@@ -125,6 +127,58 @@ def _format_user_traceback(exc: BaseException, code_text: str) -> str:
         type(exc), exc, tb if tb is not None else exc.__traceback__,
     )
     return "".join(formatted)
+
+
+# Types we know dill serializes without issue. Top-level values of these
+# types skip the pre-flight pickle test — that's the difference between a
+# well-behaved cell paying nothing and paying the cost of pickling its data
+# twice (once for the test, once in the engine's persist step).
+_NAMESPACE_FAST_TYPES: tuple[type, ...] = (
+    type(None), bool, int, float, complex, str, bytes, bytearray,
+    pd.DataFrame, pd.Series, pd.Index,
+    np.ndarray, np.generic,
+)
+
+
+def _filter_unpicklable_namespace(
+    namespace: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
+    """Return a namespace safe to dill-pickle, plus a list of dropped entries.
+
+    The Forge engine persists each FreeformCode cell's namespace via dill so
+    downstream cells can consume it. Some values commonly land in the
+    namespace that can't be serialized — DB connections, generators, file
+    handles, threads, Snowflake handlers — and one bad value fails the entire
+    pickle, breaking the cell.
+
+    Strategy: skip values of known-safe types entirely, bulk-test the rest,
+    and only walk per-key when the bulk test fails. Returned `dropped`
+    entries are (name, type, error) triples used for the cell's warning.
+    """
+    risky_keys = [
+        k for k, v in namespace.items() if not isinstance(v, _NAMESPACE_FAST_TYPES)
+    ]
+    if not risky_keys:
+        return namespace, []
+
+    risky_subset = {k: namespace[k] for k in risky_keys}
+    try:
+        dill.dumps(risky_subset, recurse=True)
+        return namespace, []
+    except Exception:
+        pass
+
+    safe: dict[str, Any] = {k: v for k, v in namespace.items() if k not in risky_keys}
+    dropped: list[tuple[str, str, str]] = []
+    for key in risky_keys:
+        value = namespace[key]
+        try:
+            dill.dumps(value, recurse=True)
+        except Exception as exc:
+            dropped.append((key, type(value).__name__, str(exc).splitlines()[0]))
+            continue
+        safe[key] = value
+    return safe, dropped
 
 
 def _is_figure_like(value: Any) -> bool:
@@ -393,6 +447,12 @@ class FreeformCode(BaseBlock):
             if key not in harness_keys and not key.startswith("__")
         }
 
+        # The engine pickles this namespace via dill so downstream cells can
+        # read it. Some values can't be pickled (DB connections, generators,
+        # threads, file handles). Drop those rather than failing the cell —
+        # they couldn't have travelled downstream regardless.
+        user_namespace, _dropped_namespace = _filter_unpicklable_namespace(user_namespace)
+
         # Pure-Jupyter display: only `.show()`-ed figures and the last bare
         # expression render. Stdout, repr, and DataFrames bundle into one
         # composite HTML panel so common cases stay a single artifact (which
@@ -425,6 +485,15 @@ class FreeformCode(BaseBlock):
             stdout_text = (
                 stdout_text[:_MAX_STDOUT_BYTES] + "\n... (output truncated)\n"
             )
+
+        if _dropped_namespace:
+            note_lines = [
+                f"[Forge] Dropped {len(_dropped_namespace)} unpicklable variable(s) "
+                "from the cell namespace (won't be available downstream):",
+            ]
+            for key, type_name, err in _dropped_namespace:
+                note_lines.append(f"  - {key} ({type_name}): {err}")
+            stdout_text = "\n".join(note_lines) + "\n\n" + stdout_text
 
         display_html = _build_display_html(stdout_text, repr_text, dataframe_html)
         if display_html:

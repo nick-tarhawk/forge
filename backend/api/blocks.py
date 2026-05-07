@@ -30,6 +30,8 @@ def list_blocks(services: AppServices = Depends(get_services)) -> list[dict]:
                     "description": param.description,
                     "example": param.example,
                     "browse_mode": param.browse_mode,
+                    "widget_kind": param.widget_kind,
+                    "widget_options": param.widget_options,
                 }
                 for param in spec.param_schema
             ],

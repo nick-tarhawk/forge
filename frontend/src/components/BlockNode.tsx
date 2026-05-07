@@ -26,6 +26,7 @@ import {
   useCategoryStyleVersion,
 } from "@/utils/categoryStyles";
 import { useNodeOperations } from "./NodeOperationsContext";
+import { InlineParamWidget } from "./InlineParamWidget";
 
 // Monaco is only needed when the user actually has a code-typed block on the
 // canvas. Lazy-load to keep the initial bundle slim.
@@ -107,6 +108,23 @@ export const BlockNode = memo(function BlockNode({
       const currentParams = (data.params ?? {}) as Record<string, unknown>;
       if (currentParams.code === next) return;
       nodeOps.updateNodeParams(id, { ...currentParams, code: next });
+    },
+    [id, data.params, nodeOps],
+  );
+
+  // Params with `widget_kind` set in their schema render inline on the node
+  // body (slider, dropdown, date picker, etc.). Editing them goes through
+  // the same param-update flow as the inspector, so staleness propagates.
+  const widgetParams = (data.paramSchema ?? []).filter(
+    (p) => p.widget_kind != null,
+  );
+
+  const handleWidgetChange = useCallback(
+    (key: string, next: unknown) => {
+      if (!nodeOps) return;
+      const currentParams = (data.params ?? {}) as Record<string, unknown>;
+      if (currentParams[key] === next) return;
+      nodeOps.updateNodeParams(id, { ...currentParams, [key]: next });
     },
     [id, data.params, nodeOps],
   );
@@ -417,6 +435,122 @@ export const BlockNode = memo(function BlockNode({
     [],
   );
 
+  // Second draggable split, *inside* the output pane: when a cell emits both
+  // a text-display panel and a figure, this lets the user rebalance the two.
+  // Only active when there are exactly 2 artifacts; for 3+ we fall back to
+  // equal flex distribution since multiple inner sliders would be noisy.
+  const [outputRatio, setOutputRatio] = useState(0.5);
+  const outputContainerRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingOutputRef = useRef(false);
+  const dualArtifact = !singleImageMode && images.length === 2;
+
+  const handleOutputPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      isDraggingOutputRef.current = true;
+    },
+    [],
+  );
+
+  const handleOutputPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isDraggingOutputRef.current) return;
+      const container = outputContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const offsetY = e.clientY - rect.top;
+      const ratio = Math.max(0.1, Math.min(0.9, offsetY / rect.height));
+      setOutputRatio(ratio);
+    },
+    [],
+  );
+
+  const handleOutputPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      isDraggingOutputRef.current = false;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    },
+    [],
+  );
+
+  // Render one checkpoint artifact (interactive HTML iframe or image button).
+  // Sizing is parametric so the same code drives single, equal-flex, and
+  // explicit-flex-basis layouts in the output pane.
+  const renderCheckpointArtifact = (
+    filename: string,
+    wrapClasses: string,
+    wrapStyle?: React.CSSProperties,
+  ) => {
+    const url = checkpointId ? checkpointImageUrl(checkpointId, filename) : null;
+    if (!url) return null;
+    const interactive = filename.toLowerCase().endsWith(".html");
+    if (interactive) {
+      return (
+        <div
+          key={filename}
+          className={`
+            nodrag nopan nowheel
+            relative block w-full rounded overflow-hidden
+            border border-forge-border hover:border-forge-accent
+            transition-[border-color,box-shadow] duration-150
+            hover:shadow-md hover:shadow-forge-accent/10
+            ${wrapClasses}
+          `}
+          style={wrapStyle}
+        >
+          <iframe
+            src={url}
+            title={filename}
+            className="block w-full h-full bg-white"
+            style={{ border: 0 }}
+          />
+          <ExpandOverlayButton
+            onClick={() => setLightboxSrc(url)}
+            title="Expand"
+          />
+        </div>
+      );
+    }
+    return (
+      <button
+        key={filename}
+        className={`
+          nodrag nopan
+          block w-full rounded overflow-hidden
+          border border-forge-border hover:border-forge-accent
+          transition-[border-color,box-shadow] duration-150 cursor-zoom-in
+          hover:shadow-md hover:shadow-forge-accent/10
+          ${wrapClasses}
+        `}
+        style={wrapStyle}
+        onClick={(e) => {
+          e.stopPropagation();
+          setLightboxSrc(url);
+        }}
+        title="Click to expand"
+      >
+        <img
+          src={url}
+          alt={filename}
+          loading="lazy"
+          className="block w-full h-full object-contain"
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              setPrimaryImageAspect(img.naturalWidth / img.naturalHeight);
+            }
+          }}
+          draggable={false}
+        />
+      </button>
+    );
+  };
+
   return (
     <>
       <div
@@ -494,6 +628,30 @@ export const BlockNode = memo(function BlockNode({
           </div>
         </div>
 
+        {/* Inline parameter widgets (slider/dropdown/text/date/...). Rendered
+            for any param whose schema declares a widget_kind. */}
+        {widgetParams.length > 0 && (
+          <div className="px-2 py-1.5 space-y-1.5 border-b border-forge-border/40">
+            {widgetParams.map((spec) => (
+              <div key={spec.key} className="space-y-0.5">
+                {spec.widget_kind !== "toggle" && (
+                  <label className="block text-[10px] text-forge-muted leading-tight">
+                    {spec.key}
+                  </label>
+                )}
+                <InlineParamWidget
+                  paramSpec={spec}
+                  value={(data.params as Record<string, unknown> | undefined)?.[
+                    spec.key
+                  ]}
+                  onChange={(next) => handleWidgetChange(spec.key, next)}
+                  disabled={status === "running"}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Split layout: editor + draggable boundary + rendered artifact.
             Active only for code blocks with a single inline artifact. */}
         {useSplitLayout && (
@@ -519,6 +677,7 @@ export const BlockNode = memo(function BlockNode({
                   height="100%"
                   fontSize={8}
                   ariaLabel="cell code"
+                  focusKey={id}
                 />
               </Suspense>
             </div>
@@ -539,75 +698,61 @@ export const BlockNode = memo(function BlockNode({
               onPointerCancel={handleSplitPointerUp}
             />
             <div
-              className={`px-2 pb-2 pt-1 min-h-0 ${singleImageMode ? "" : "flex flex-col gap-1.5 overflow-hidden"}`}
+              ref={outputContainerRef}
+              className={`px-2 pb-2 pt-1 min-h-0 ${
+                singleImageMode
+                  ? ""
+                  : dualArtifact
+                    ? "flex flex-col"
+                    : "flex flex-col gap-1.5 overflow-hidden"
+              }`}
               style={{ flexBasis: `${(1 - splitRatio) * 100}%`, flexShrink: 0 }}
             >
-              {images.map((filename) => {
-                const url = checkpointId
-                  ? checkpointImageUrl(checkpointId, filename)
-                  : null;
-                if (!url) return null;
-                const interactive = filename.toLowerCase().endsWith(".html");
-                const wrapSize = singleImageMode ? "h-full" : "flex-1 min-h-0";
-                if (interactive) {
-                  return (
-                    <div
-                      key={filename}
-                      className={`
-                        nodrag nopan nowheel
-                        relative block w-full ${wrapSize} rounded overflow-hidden
-                        border border-forge-border hover:border-forge-accent
-                        transition-[border-color,box-shadow] duration-150
-                        hover:shadow-md hover:shadow-forge-accent/10
-                      `}
-                    >
-                      <iframe
-                        src={url}
-                        title={filename}
-                        className="block w-full h-full bg-white"
-                        style={{ border: 0 }}
-                      />
-                      <ExpandOverlayButton
-                        onClick={() => setLightboxSrc(url)}
-                        title="Expand"
-                      />
-                    </div>
-                  );
-                }
-                return (
-                  <button
-                    key={filename}
-                    className={`
-                      nodrag nopan
-                      block w-full ${wrapSize} rounded overflow-hidden
-                      border border-forge-border hover:border-forge-accent
-                      transition-[border-color,box-shadow] duration-150 cursor-zoom-in
-                      hover:shadow-md hover:shadow-forge-accent/10
-                    `}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setLightboxSrc(url);
-                    }}
-                    title="Click to expand"
-                  >
-                    <img
-                      src={url}
-                      alt={filename}
-                      loading="lazy"
-                      className="block w-full h-full object-contain"
-                      onLoad={(e) => {
-                        const img = e.currentTarget;
-                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                          setPrimaryImageAspect(
-                            img.naturalWidth / img.naturalHeight,
-                          );
-                        }
-                      }}
-                      draggable={false}
-                    />
-                  </button>
-                );
-              })}
+              {dualArtifact ? (
+                <>
+                  {renderCheckpointArtifact(
+                    images[0],
+                    "min-h-0",
+                    {
+                      flexGrow: outputRatio,
+                      flexShrink: 1,
+                      flexBasis: 0,
+                    },
+                  )}
+                  <div
+                    role="separator"
+                    aria-orientation="horizontal"
+                    aria-label="Resize output panes"
+                    title="Drag to resize"
+                    className="
+                      nodrag nopan nowheel
+                      flex-shrink-0 h-1.5 my-1 cursor-ns-resize
+                      bg-forge-border hover:bg-forge-accent
+                      transition-colors duration-150
+                    "
+                    onPointerDown={handleOutputPointerDown}
+                    onPointerMove={handleOutputPointerMove}
+                    onPointerUp={handleOutputPointerUp}
+                    onPointerCancel={handleOutputPointerUp}
+                  />
+                  {renderCheckpointArtifact(
+                    images[1],
+                    "min-h-0",
+                    {
+                      flexGrow: 1 - outputRatio,
+                      flexShrink: 1,
+                      flexBasis: 0,
+                    },
+                  )}
+                </>
+              ) : (
+                images.map((filename) =>
+                  renderCheckpointArtifact(
+                    filename,
+                    singleImageMode ? "h-full" : "flex-1 min-h-0",
+                  ),
+                )
+              )}
             </div>
           </div>
         )}
@@ -631,6 +776,7 @@ export const BlockNode = memo(function BlockNode({
                 height="100%"
                 fontSize={8}
                 ariaLabel="cell code"
+                focusKey={id}
               />
             </Suspense>
           </div>

@@ -78,8 +78,20 @@ async def execute_pipeline_ws(websocket: WebSocket, pipeline_id: str) -> None:
         await websocket.close(code=1008)
         return
 
+    # Run options come in as query params: ?force=1&only=node_a,node_b
+    # so the frontend can wire "force re-run all" and "run only this block"
+    # without changing the WS message protocol.
+    qp = websocket.query_params
+    force_rerun = qp.get("force", "").lower() in ("1", "true", "yes")
+    only_raw = qp.get("only", "")
+    only_node_ids = [s for s in (p.strip() for p in only_raw.split(",")) if s] if only_raw else []
+    run_options: dict[str, Any] = {
+        "force_rerun": force_rerun,
+        "only_node_ids": only_node_ids,
+    }
+
     try:
-        run = services.execution_manager.start_execution(pipeline_id, pipeline)
+        run = services.execution_manager.start_execution(pipeline_id, pipeline, run_options)
     except RuntimeError as exc:
         await websocket.send_json(
             {"type": "run_status", "status": "error", "message": str(exc)}

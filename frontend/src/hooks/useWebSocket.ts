@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import { openExecutionSocket } from "@/api/client";
+import { openExecutionSocket, type RunOptions } from "@/api/client";
 import type { WsMessage } from "@/types/pipeline";
 
 interface UseWebSocketOptions {
@@ -21,14 +21,15 @@ export function useWebSocket(options: UseWebSocketOptions) {
     onCloseRef.current = onClose;
   }, [onClose]);
 
-  const connect = useCallback((pipelineId: string) => {
-    // Close any existing socket
-    if (wsRef.current) {
-      wsRef.current.close();
-    }
+  const connect = useCallback(
+    (pipelineId: string, runOptions?: RunOptions) => {
+      // Close any existing socket
+      if (wsRef.current) {
+        wsRef.current.close();
+      }
 
-    const ws = openExecutionSocket(pipelineId);
-    wsRef.current = ws;
+      const ws = openExecutionSocket(pipelineId, runOptions);
+      wsRef.current = ws;
 
     ws.onmessage = (event: MessageEvent) => {
       try {
@@ -46,7 +47,9 @@ export function useWebSocket(options: UseWebSocketOptions) {
     ws.onerror = () => {
       ws.close();
     };
-  }, []);
+    },
+    [],
+  );
 
   const disconnect = useCallback(() => {
     wsRef.current?.close();

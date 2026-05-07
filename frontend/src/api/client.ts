@@ -500,14 +500,37 @@ export async function getMcpConfig(): Promise<McpConfigResponse> {
 
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
-export function openExecutionSocket(pipelineId: string): WebSocket {
+export interface RunOptions {
+  /** Skip checkpoint reuse — re-execute every reachable node. */
+  force?: boolean;
+  /** Restrict execution to these node ids; others must serve from cache. */
+  onlyNodeIds?: string[];
+}
+
+function buildRunQuery(options?: RunOptions): string {
+  if (!options) return "";
+  const parts: string[] = [];
+  if (options.force) parts.push("force=1");
+  if (options.onlyNodeIds && options.onlyNodeIds.length > 0) {
+    parts.push(`only=${encodeURIComponent(options.onlyNodeIds.join(","))}`);
+  }
+  return parts.length > 0 ? `?${parts.join("&")}` : "";
+}
+
+export function openExecutionSocket(
+  pipelineId: string,
+  options?: RunOptions,
+): WebSocket {
+  const query = buildRunQuery(options);
   if (_baseURL.startsWith("http")) {
     const port = _baseURL.match(/:(\d+)/)?.[1] ?? "40964";
     return new WebSocket(
-      `ws://${TAURI_BACKEND_HOST}:${port}/api/ws/execute/${pipelineId}`,
+      `ws://${TAURI_BACKEND_HOST}:${port}/api/ws/execute/${pipelineId}${query}`,
     );
   }
   const protocol = window.location.protocol === "https:" ? "wss" : "ws";
   const host = window.location.host;
-  return new WebSocket(`${protocol}://${host}/api/ws/execute/${pipelineId}`);
+  return new WebSocket(
+    `${protocol}://${host}/api/ws/execute/${pipelineId}${query}`,
+  );
 }

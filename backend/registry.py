@@ -136,6 +136,20 @@ def _field_browse_mode(field: FieldInfo) -> str | None:
     return browse_mode if isinstance(browse_mode, str) else None
 
 
+def _field_widget_kind(field: FieldInfo) -> str | None:
+    if not isinstance(field.json_schema_extra, dict):
+        return None
+    kind = field.json_schema_extra.get("widget_kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _field_widget_options(field: FieldInfo) -> dict[str, Any] | None:
+    if not isinstance(field.json_schema_extra, dict):
+        return None
+    options = field.json_schema_extra.get("widget_options")
+    return options if isinstance(options, dict) else None
+
+
 @dataclass(slots=True)
 class BlockParamSpec:
     key: str
@@ -145,6 +159,8 @@ class BlockParamSpec:
     description: str
     example: Any
     browse_mode: str | None
+    widget_kind: str | None = None
+    widget_options: dict[str, Any] | None = None
 
 
 def _extract_param_specs(block_cls: type[BaseBlock]) -> list[BlockParamSpec]:
@@ -173,6 +189,8 @@ def _extract_param_specs(block_cls: type[BaseBlock]) -> list[BlockParamSpec]:
                 description=description,
                 example=_field_example(field, default),
                 browse_mode=_field_browse_mode(field),
+                widget_kind=_field_widget_kind(field),
+                widget_options=_field_widget_options(field),
             )
         )
     return specs
