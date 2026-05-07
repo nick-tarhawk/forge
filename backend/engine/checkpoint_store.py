@@ -11,6 +11,7 @@ import dill
 import numpy as np
 import pandas as pd
 
+from backend.block import HtmlArtifact
 from backend.engine.object_store import ObjectStore
 from backend.engine.provenance import Provenance, canonical_json
 
@@ -200,7 +201,12 @@ class CheckpointStore:
         for idx, image in enumerate(images):
             base = f"image_{idx}_{checkpoint_id[:8]}"
 
-            if hasattr(image, "savefig"):
+            if isinstance(image, HtmlArtifact):
+                # Pre-rendered HTML (e.g. FreeformCode display panel bundling
+                # stdout / repr / DataFrame.to_html into one iframe target).
+                name = f"{base}.html"
+                (image_dir / name).write_text(image.html, encoding="utf-8")
+            elif hasattr(image, "savefig"):
                 # matplotlib Figure
                 name = f"{base}.png"
                 image.savefig(image_dir / name, bbox_inches="tight")

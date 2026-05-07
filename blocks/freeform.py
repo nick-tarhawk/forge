@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from typing import Any
+import ast
+import io
+import linecache
+import traceback as _traceback
+import types
+from contextlib import contextmanager, redirect_stdout
+from html import escape
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
@@ -10,18 +17,164 @@ from backend.block import (
     BlockOutput,
     BlockParams,
     BlockValidationError,
+    HtmlArtifact,
     block_param,
 )
 
 
 _MAX_SLOTS = 8
+_MAX_STDOUT_BYTES = 64 * 1024
+_MAX_DATAFRAME_DISPLAY_ROWS = 100
+_MAX_ERROR_BYTES = 16 * 1024
+_USER_CODE_FILENAME = "<FreeformCode>"
 
 _DEFAULT_CODE = """\
 # `data` is the parent's DataFrame (or the variable named `data` from the parent's namespace).
 # Define output_0..output_N for downstream regular blocks.
 # All variables you define here are visible to downstream freeform blocks.
+# A bare expression on the last line displays its value (Jupyter-style):
+#   `df` shows the DataFrame, `fig` shows a figure, `42` shows `42`.
+# `print(...)` and `fig.show()` also render into the cell's output panel.
 output_0 = data.copy()
 """
+
+
+def _split_last_expr(tree: ast.Module) -> ast.Expression | None:
+    """If the module's last node is a bare expression, separate it for eval.
+
+    This is what gives FreeformCode its Jupyter-cell feel: the body is exec'd
+    for side effects, then the trailing expression (if any) is eval'd so its
+    value can be captured and rendered.
+    """
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        last_node = tree.body.pop()
+        expr_module = ast.Expression(body=last_node.value)
+        ast.copy_location(expr_module, last_node)
+        return expr_module
+    return None
+
+
+@contextmanager
+def _capture_show_calls(shown: list[Any]) -> Iterator[None]:
+    """Redirect `.show()` calls into a list instead of opening browsers/windows.
+
+    Plotly's `Figure.show()` defaults to a browser renderer; matplotlib's
+    `pyplot.show()` opens a GUI window. Inside a cell we want both to add
+    the figure to the cell's output instead.
+    """
+    patches: list[tuple[Any, str, Any]] = []
+
+    try:
+        import plotly.graph_objects as go  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        original_go_show = go.Figure.show
+
+        def _go_show_intercept(self: Any, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            shown.append(self)
+
+        go.Figure.show = _go_show_intercept  # type: ignore[method-assign]
+        patches.append((go.Figure, "show", original_go_show))
+
+    try:
+        import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        original_plt_show = plt.show
+
+        def _plt_show_intercept(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            fig = plt.gcf()
+            if fig is not None:
+                shown.append(fig)
+
+        plt.show = _plt_show_intercept
+        patches.append((plt, "show", original_plt_show))
+
+    try:
+        yield
+    finally:
+        for owner, name, original in patches:
+            setattr(owner, name, original)
+
+
+def _format_user_traceback(exc: BaseException, code_text: str) -> str:
+    """Format a traceback for a user cell error, hiding the FreeformCode harness.
+
+    Two improvements over `traceback.format_exc()` here:
+    1. Frames whose filename isn't `<FreeformCode>` (i.e. our own `exec` call
+       in execute()) are skipped, so the user sees a chain that starts at
+       their code instead of inside Forge.
+    2. We seed `linecache` with the cell's source, so `<FreeformCode>` frames
+       render with the actual offending line (otherwise traceback prints
+       `File "<FreeformCode>", line N, in <module>` with no source).
+    """
+    code_lines = [line + "\n" for line in code_text.splitlines()]
+    linecache.cache[_USER_CODE_FILENAME] = (
+        len(code_text), None, code_lines, _USER_CODE_FILENAME,
+    )
+
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_frame.f_code.co_filename != _USER_CODE_FILENAME:
+        tb = tb.tb_next
+
+    formatted = _traceback.format_exception(
+        type(exc), exc, tb if tb is not None else exc.__traceback__,
+    )
+    return "".join(formatted)
+
+
+def _is_figure_like(value: Any) -> bool:
+    if isinstance(value, (pd.DataFrame, types.ModuleType)):
+        return False
+    return (
+        hasattr(value, "write_html")
+        or hasattr(value, "savefig")
+        or hasattr(value, "write_image")
+    )
+
+
+def _build_display_html(
+    stdout_text: str,
+    repr_text: str,
+    dataframe_html: str,
+) -> str:
+    """Bundle textual + tabular cell output into one self-contained HTML page.
+
+    Returns "" when there's nothing to display, signalling the caller to
+    skip emitting an artifact entirely (avoids empty iframes). Theming
+    matches the Forge dark canvas so the iframe blends with the node chrome.
+    """
+    if not (stdout_text or repr_text or dataframe_html):
+        return ""
+
+    parts: list[str] = []
+    if stdout_text:
+        parts.append(f'<pre class="stream">{escape(stdout_text)}</pre>')
+    if dataframe_html:
+        parts.append(f'<div class="display">{dataframe_html}</div>')
+    if repr_text:
+        parts.append(f'<pre class="repr">{escape(repr_text)}</pre>')
+    body = "\n".join(parts)
+
+    return (
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+        "body{margin:0;padding:8px 10px;"
+        "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+        "font-size:11px;color:#e7e9ee;background:#1a1c20;}"
+        "pre.stream,pre.repr{margin:0 0 6px 0;white-space:pre-wrap;"
+        "word-break:break-word;}"
+        "pre.repr{color:#c9cdd4;}"
+        ".display{overflow-x:auto;margin-bottom:6px;}"
+        ".display table{border-collapse:collapse;font-size:11px;}"
+        ".display th,.display td{border:1px solid #2c3038;padding:2px 6px;}"
+        ".display th{background:#20232a;}"
+        ".display tr:nth-child(even){background:#1d2025;}"
+        f"</style></head><body>{body}</body></html>"
+    )
 
 
 class _SlotProxy:
@@ -182,10 +335,43 @@ class FreeformCode(BaseBlock):
                 harness_keys.add(slot_name)
 
         code_text = params.code or ""
+
+        # Parse the cell. If the last node is a bare expression, peel it off
+        # so we can eval it separately and capture its value (Jupyter-style
+        # display) — `df` on a final line should render the DataFrame.
         try:
-            exec(compile(code_text, "<FreeformCode>", "exec"), env)
+            tree = ast.parse(code_text, mode="exec")
+        except SyntaxError as exc:
+            raise BlockValidationError(f"FreeformCode parse failed: {exc}") from exc
+        last_expr_module = _split_last_expr(tree)
+        body_code = compile(tree, "<FreeformCode>", "exec")
+        last_expr_code = (
+            compile(last_expr_module, "<FreeformCode>", "eval")
+            if last_expr_module is not None
+            else None
+        )
+
+        stdout_buf = io.StringIO()
+        shown_figures: list[Any] = []
+        last_value: Any = None
+
+        try:
+            with redirect_stdout(stdout_buf), _capture_show_calls(shown_figures):
+                exec(body_code, env)
+                if last_expr_code is not None:
+                    last_value = eval(last_expr_code, env)
         except Exception as exc:
-            raise BlockValidationError(f"FreeformCode execution failed: {exc}") from exc
+            tb_text = _format_user_traceback(exc, code_text)
+            stdout_text = stdout_buf.getvalue()
+            parts: list[str] = []
+            if stdout_text.strip():
+                parts.append(stdout_text.rstrip())
+                parts.append("")
+            parts.append(tb_text.rstrip())
+            msg = "\n".join(parts)
+            if len(msg) > _MAX_ERROR_BYTES:
+                msg = msg[:_MAX_ERROR_BYTES] + "\n... (error output truncated)"
+            raise BlockValidationError(msg) from exc
 
         # Collect output frames from declared output_i variables.
         outputs: dict[str, pd.DataFrame] = {}
@@ -207,8 +393,48 @@ class FreeformCode(BaseBlock):
             if key not in harness_keys and not key.startswith("__")
         }
 
+        # Pure-Jupyter display: only `.show()`-ed figures and the last bare
+        # expression render. Stdout, repr, and DataFrames bundle into one
+        # composite HTML panel so common cases stay a single artifact (which
+        # plays well with the editor/output split layout).
+        images: list[Any] = []
+        seen_ids: set[int] = set()
+        for fig in shown_figures:
+            if id(fig) not in seen_ids:
+                seen_ids.add(id(fig))
+                images.append(fig)
+
+        repr_text = ""
+        dataframe_html = ""
+        if last_value is not None:
+            if isinstance(last_value, pd.DataFrame):
+                dataframe_html = last_value.to_html(
+                    max_rows=_MAX_DATAFRAME_DISPLAY_ROWS,
+                    classes="dataframe",
+                    border=0,
+                )
+            elif _is_figure_like(last_value):
+                if id(last_value) not in seen_ids:
+                    seen_ids.add(id(last_value))
+                    images.append(last_value)
+            else:
+                repr_text = repr(last_value)
+
+        stdout_text = stdout_buf.getvalue()
+        if len(stdout_text) > _MAX_STDOUT_BYTES:
+            stdout_text = (
+                stdout_text[:_MAX_STDOUT_BYTES] + "\n... (output truncated)\n"
+            )
+
+        display_html = _build_display_html(stdout_text, repr_text, dataframe_html)
+        if display_html:
+            # Display panel sits first so it appears above any figures in the
+            # frontend's stacked / single-image renderer.
+            images.insert(0, HtmlArtifact(html=display_html))
+
         return BlockOutput(
             data=outputs["output_0"],
             outputs=outputs,
+            images=images,
             namespace=user_namespace,
         )

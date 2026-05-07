@@ -12,6 +12,18 @@ from backend.progress import ProgressBar, progress_iter
 
 
 @dataclass(slots=True)
+class HtmlArtifact:
+    """Raw HTML to be persisted in the checkpoint as a .html artifact.
+
+    Used by blocks that build their own display markup (e.g. FreeformCode
+    bundling stdout/repr/DataFrame output into a single iframe-rendered
+    panel) and need it to flow through the standard image artifact path.
+    """
+
+    html: str
+
+
+@dataclass(slots=True)
 class BlockOutput:
     data: pd.DataFrame
     outputs: dict[str, pd.DataFrame] = field(default_factory=dict)
@@ -165,6 +177,7 @@ __all__ = [
     "BlockOutput",
     "BlockValidationError",
     "BrowseMode",
+    "HtmlArtifact",
     "ProgressBar",
     "block_param",
     "progress_iter",

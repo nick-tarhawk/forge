@@ -1,4 +1,13 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Handle,
@@ -91,11 +100,6 @@ export const BlockNode = memo(function BlockNode({
     maxHandles > 1 ? 30 + (maxHandles - 1) * 24 + 20 : undefined;
   const isViz = category === "Visualization";
   const isCode = blockHasCodeParam(data);
-  const minResizableHeight = isCode
-    ? Math.max(minHeight ?? 0, 220)
-    : isViz
-      ? Math.max(minHeight ?? 0, 86)
-      : Math.max(minHeight ?? 0, 170);
 
   const handleCodeChange = useCallback(
     (next: string) => {
@@ -107,13 +111,20 @@ export const BlockNode = memo(function BlockNode({
     [id, data.params, nodeOps],
   );
 
-  // React Flow listens for arrows/space/etc. via native document listeners,
-  // which fire after React's synthetic event system. Stop the native bubble
-  // phase at the editor wrapper so keystrokes never reach document.
-  const editorWrapperRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!isCode) return;
-    const el = editorWrapperRef.current;
+  // React Flow listens for arrows/space/Ctrl+V/etc. via native document
+  // listeners that fire during the bubble phase. We must stop the native
+  // bubble at the editor wrapper so canvas-level shortcuts (paste a node,
+  // delete selection, …) never fire while the cursor is in Monaco.
+  //
+  // Use a callback ref so the listener tracks element identity: the editor
+  // wrapper unmounts/remounts when the split layout toggles, and a useRef +
+  // useEffect([isCode]) misses that and leaves the listener on the dead div.
+  const editorListenerCleanupRef = useRef<(() => void) | null>(null);
+  const editorWrapperRef = useCallback((el: HTMLDivElement | null) => {
+    if (editorListenerCleanupRef.current) {
+      editorListenerCleanupRef.current();
+      editorListenerCleanupRef.current = null;
+    }
     if (!el) return;
     const stop = (e: KeyboardEvent) => {
       e.stopPropagation();
@@ -121,12 +132,12 @@ export const BlockNode = memo(function BlockNode({
     el.addEventListener("keydown", stop);
     el.addEventListener("keyup", stop);
     el.addEventListener("keypress", stop);
-    return () => {
+    editorListenerCleanupRef.current = () => {
       el.removeEventListener("keydown", stop);
       el.removeEventListener("keyup", stop);
       el.removeEventListener("keypress", stop);
     };
-  }, [isCode]);
+  }, []);
   const checkpointId = nodeState?.checkpointId;
   const progressCurrent = nodeState?.progressCurrent;
   const progressTotal = nodeState?.progressTotal;
@@ -148,10 +159,24 @@ export const BlockNode = memo(function BlockNode({
   const [primaryImageAspect, setPrimaryImageAspect] = useState<number | null>(null);
   const prevCheckpointRef = useRef<string | undefined>(undefined);
   const autoSizedCheckpointRef = useRef<string | null>(null);
+  const codeAutoSizedCheckpointRef = useRef<string | null>(null);
   const idleNormalizedRef = useRef(false);
 
+  // Code blocks with rendered artifacts host two flex-1 panes (editor + image),
+  // so they need roughly double the headroom of an editor-only cell.
+  const hasArtifacts = images.length > 0;
+  const minResizableHeight = isCode
+    ? Math.max(minHeight ?? 0, hasArtifacts ? 360 : 220)
+    : isViz
+      ? Math.max(minHeight ?? 0, 86)
+      : Math.max(minHeight ?? 0, 170);
+
   useEffect(() => {
-    if (!isViz || !checkpointId || checkpointId === prevCheckpointRef.current) {
+    if (
+      !(isViz || isCode) ||
+      !checkpointId ||
+      checkpointId === prevCheckpointRef.current
+    ) {
       return;
     }
     prevCheckpointRef.current = checkpointId;
@@ -159,6 +184,7 @@ export const BlockNode = memo(function BlockNode({
     setImages([]);
     setPrimaryImageAspect(null);
     autoSizedCheckpointRef.current = null;
+    codeAutoSizedCheckpointRef.current = null;
     idleNormalizedRef.current = false;
     let cancelled = false;
     void getCheckpointProvenance(checkpointId)
@@ -173,7 +199,7 @@ export const BlockNode = memo(function BlockNode({
     return () => {
       cancelled = true;
     };
-  }, [isViz, checkpointId]);
+  }, [isViz, isCode, checkpointId]);
 
   // Clear thumbnails when node goes stale or idle so old images don't linger
   useEffect(() => {
@@ -182,6 +208,7 @@ export const BlockNode = memo(function BlockNode({
       setPrimaryImageAspect(null);
       prevCheckpointRef.current = undefined;
       autoSizedCheckpointRef.current = null;
+      codeAutoSizedCheckpointRef.current = null;
       idleNormalizedRef.current = false;
     }
   }, [status]);
@@ -273,7 +300,9 @@ export const BlockNode = memo(function BlockNode({
     const safeNodeWidth = Math.max(140, Math.round(baseNodeWidth));
     const innerImageWidth = Math.max(180, safeNodeWidth - 20);
     const imageHeight = innerImageWidth / primaryImageAspect;
-    const chromeHeight = 76 + (showProgress ? 34 : 0) + (hasError ? 24 : 0);
+    const isMultilineError = hasError && Boolean(nodeState?.errorMessage?.includes("\n"));
+    const errorChrome = hasError ? (isMultilineError ? 200 : 24) : 0;
+    const chromeHeight = 76 + (showProgress ? 34 : 0) + errorChrome;
     const nextHeight = Math.max(minResizableHeight, Math.round(chromeHeight + imageHeight));
 
     autoSizedCheckpointRef.current = checkpointId;
@@ -298,13 +327,95 @@ export const BlockNode = memo(function BlockNode({
     id,
     isViz,
     minResizableHeight,
+    nodeState?.errorMessage,
     primaryImageAspect,
     setNodes,
     showProgress,
     width,
   ]);
 
+  // When a code block first produces an artifact, the user likely sized the
+  // node for editor-only. HTML iframes don't expose intrinsic dimensions, so
+  // grow to a sensible target rather than fitting an aspect ratio.
+  useEffect(() => {
+    if (!isCode || !checkpointId || images.length === 0) return;
+    if (codeAutoSizedCheckpointRef.current === checkpointId) return;
+    codeAutoSizedCheckpointRef.current = checkpointId;
+
+    const existing = getNode(id);
+    const currentHeight =
+      typeof existing?.style?.height === "number"
+        ? Number(existing.style.height)
+        : 0;
+    const targetHeight = Math.max(minResizableHeight, 480);
+    if (currentHeight >= targetHeight) return;
+
+    setNodes((ns) =>
+      ns.map((n) =>
+        n.id === id
+          ? {
+              ...n,
+              style: {
+                ...n.style,
+                height: targetHeight,
+              },
+            }
+          : n,
+      ),
+    );
+  }, [
+    checkpointId,
+    getNode,
+    id,
+    images.length,
+    isCode,
+    minResizableHeight,
+    setNodes,
+  ]);
+
   const singleImageMode = images.length === 1;
+
+  // Draggable split between editor and rendered artifact (only when both
+  // are present and there's a single iframe/image). Ratio is the editor's
+  // share of the body — clamped so neither pane can be squished to zero.
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingSplitRef = useRef(false);
+  const useSplitLayout = isCode && hasArtifacts;
+
+  const handleSplitPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      isDraggingSplitRef.current = true;
+    },
+    [],
+  );
+
+  const handleSplitPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isDraggingSplitRef.current) return;
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const offsetY = e.clientY - rect.top;
+      const ratio = Math.max(0.1, Math.min(0.9, offsetY / rect.height));
+      setSplitRatio(ratio);
+    },
+    [],
+  );
+
+  const handleSplitPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      isDraggingSplitRef.current = false;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    },
+    [],
+  );
 
   return (
     <>
@@ -383,8 +494,126 @@ export const BlockNode = memo(function BlockNode({
           </div>
         </div>
 
+        {/* Split layout: editor + draggable boundary + rendered artifact.
+            Active only for code blocks with a single inline artifact. */}
+        {useSplitLayout && (
+          <div
+            ref={splitContainerRef}
+            className="flex-1 min-h-0 flex flex-col"
+          >
+            <div
+              ref={editorWrapperRef}
+              className="nodrag nopan nowheel px-2 pt-2 pb-1 min-h-0"
+              style={{ flexBasis: `${splitRatio * 100}%`, flexShrink: 0 }}
+            >
+              <Suspense
+                fallback={
+                  <div className="h-full w-full rounded border border-forge-border bg-forge-bg flex items-center justify-center text-[11px] text-forge-muted">
+                    loading editor…
+                  </div>
+                }
+              >
+                <MonacoCodeEditor
+                  value={typeof data.params?.code === "string" ? (data.params.code as string) : ""}
+                  onChange={handleCodeChange}
+                  height="100%"
+                  fontSize={8}
+                  ariaLabel="cell code"
+                />
+              </Suspense>
+            </div>
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize editor and output"
+              title="Drag to resize"
+              className="
+                nodrag nopan nowheel
+                flex-shrink-0 h-1.5 cursor-ns-resize
+                bg-forge-border hover:bg-forge-accent
+                transition-colors duration-150
+              "
+              onPointerDown={handleSplitPointerDown}
+              onPointerMove={handleSplitPointerMove}
+              onPointerUp={handleSplitPointerUp}
+              onPointerCancel={handleSplitPointerUp}
+            />
+            <div
+              className={`px-2 pb-2 pt-1 min-h-0 ${singleImageMode ? "" : "flex flex-col gap-1.5 overflow-hidden"}`}
+              style={{ flexBasis: `${(1 - splitRatio) * 100}%`, flexShrink: 0 }}
+            >
+              {images.map((filename) => {
+                const url = checkpointId
+                  ? checkpointImageUrl(checkpointId, filename)
+                  : null;
+                if (!url) return null;
+                const interactive = filename.toLowerCase().endsWith(".html");
+                const wrapSize = singleImageMode ? "h-full" : "flex-1 min-h-0";
+                if (interactive) {
+                  return (
+                    <div
+                      key={filename}
+                      className={`
+                        nodrag nopan nowheel
+                        relative block w-full ${wrapSize} rounded overflow-hidden
+                        border border-forge-border hover:border-forge-accent
+                        transition-[border-color,box-shadow] duration-150
+                        hover:shadow-md hover:shadow-forge-accent/10
+                      `}
+                    >
+                      <iframe
+                        src={url}
+                        title={filename}
+                        className="block w-full h-full bg-white"
+                        style={{ border: 0 }}
+                      />
+                      <ExpandOverlayButton
+                        onClick={() => setLightboxSrc(url)}
+                        title="Expand"
+                      />
+                    </div>
+                  );
+                }
+                return (
+                  <button
+                    key={filename}
+                    className={`
+                      nodrag nopan
+                      block w-full ${wrapSize} rounded overflow-hidden
+                      border border-forge-border hover:border-forge-accent
+                      transition-[border-color,box-shadow] duration-150 cursor-zoom-in
+                      hover:shadow-md hover:shadow-forge-accent/10
+                    `}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLightboxSrc(url);
+                    }}
+                    title="Click to expand"
+                  >
+                    <img
+                      src={url}
+                      alt={filename}
+                      loading="lazy"
+                      className="block w-full h-full object-contain"
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setPrimaryImageAspect(
+                            img.naturalWidth / img.naturalHeight,
+                          );
+                        }
+                      }}
+                      draggable={false}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Inline code editor for FreeformCode-style blocks */}
-        {isCode && (
+        {isCode && !useSplitLayout && (
           <div
             ref={editorWrapperRef}
             className="nodrag nopan nowheel px-2 pt-2 pb-1 flex-1 min-h-0"
@@ -407,61 +636,8 @@ export const BlockNode = memo(function BlockNode({
           </div>
         )}
 
-        {/* Footer */}
-        <div className="px-3 py-1.5 flex items-center justify-between gap-2">
-          <span
-            className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded ${badge}`}
-          >
-            <span aria-hidden="true">{icon}</span>
-            {category}
-          </span>
-          <span className="text-[10px] text-forge-muted">
-            {STATUS_LABEL[status]}
-          </span>
-        </div>
-
-        {showProgress && (
-          <div className="px-3 pb-2">
-            <div className="mb-1 flex items-center justify-between gap-2 text-[9px] text-forge-muted">
-              <span className="truncate">
-                {progressLabel && progressLabel.trim().length > 0
-                  ? progressLabel
-                  : "Working"}
-              </span>
-              <span className="font-mono">
-                {typeof progressTotal === "number"
-                  ? `${progressCurrent ?? 0}/${progressTotal}`
-                  : `${progressCurrent ?? 0}`}
-              </span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded bg-forge-border/70">
-              <div
-                className={`h-full bg-forge-running ${progressPercent === undefined ? "animate-pulse" : "transition-[width] duration-300 ease-out"}`}
-                style={{
-                  width:
-                    progressPercent === undefined
-                      ? "35%"
-                      : `${Math.max(2, Math.round(progressPercent * 100))}%`,
-                }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Error tooltip */}
-        {status === "error" && nodeState?.errorMessage && (
-          <div className="px-3 pb-2">
-            <p
-              className="text-[10px] text-forge-error truncate"
-              title={nodeState.errorMessage}
-            >
-              {nodeState.errorMessage}
-            </p>
-          </div>
-        )}
-
         {/* Inline image thumbnails for visualization blocks */}
-        {isViz && images.length > 0 && singleImageMode && (
+        {(isViz || isCode) && images.length > 0 && singleImageMode && !useSplitLayout && (
           <div className="px-2 pb-2 flex-1 min-h-0">
             {images.map((filename) => {
               const url = checkpointId
@@ -534,7 +710,7 @@ export const BlockNode = memo(function BlockNode({
           </div>
         )}
 
-        {isViz && images.length > 1 && (
+        {(isViz || isCode) && images.length > 1 && !useSplitLayout && (
           <div className="px-2 pb-2 space-y-1.5">
             {images.map((filename) => {
               const url = checkpointId
@@ -594,6 +770,76 @@ export const BlockNode = memo(function BlockNode({
               );
             })}
           </div>
+        )}
+
+        {/* Footer */}
+        <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+          <span
+            className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded ${badge}`}
+          >
+            <span aria-hidden="true">{icon}</span>
+            {category}
+          </span>
+          <span className="text-[10px] text-forge-muted">
+            {STATUS_LABEL[status]}
+          </span>
+        </div>
+
+        {showProgress && (
+          <div className="px-3 pb-2">
+            <div className="mb-1 flex items-center justify-between gap-2 text-[9px] text-forge-muted">
+              <span className="truncate">
+                {progressLabel && progressLabel.trim().length > 0
+                  ? progressLabel
+                  : "Working"}
+              </span>
+              <span className="font-mono">
+                {typeof progressTotal === "number"
+                  ? `${progressCurrent ?? 0}/${progressTotal}`
+                  : `${progressCurrent ?? 0}`}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded bg-forge-border/70">
+              <div
+                className={`h-full bg-forge-running ${progressPercent === undefined ? "animate-pulse" : "transition-[width] duration-300 ease-out"}`}
+                style={{
+                  width:
+                    progressPercent === undefined
+                      ? "35%"
+                      : `${Math.max(2, Math.round(progressPercent * 100))}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Error display: multi-line errors (e.g. tracebacks from FreeformCode)
+            render in a scrollable monospace panel; single-line errors keep the
+            compact truncated tooltip. */}
+        {status === "error" && nodeState?.errorMessage && (
+          nodeState.errorMessage.includes("\n") ? (
+            <div className="nodrag nopan nowheel px-2 pb-2 min-h-0">
+              <pre
+                className="
+                  text-[10px] text-forge-error font-mono leading-snug
+                  bg-forge-bg/60 border border-forge-error/40 rounded
+                  px-2 py-1.5 overflow-auto whitespace-pre
+                  max-h-48
+                "
+              >
+                {nodeState.errorMessage}
+              </pre>
+            </div>
+          ) : (
+            <div className="px-3 pb-2">
+              <p
+                className="text-[10px] text-forge-error truncate"
+                title={nodeState.errorMessage}
+              >
+                {nodeState.errorMessage}
+              </p>
+            </div>
+          )
         )}
 
         {/* Output handles — position the Handle directly so its DOM center
